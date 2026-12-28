@@ -264,6 +264,32 @@ public class OllamaApiClientTests
 
 			builder.Length.ShouldBe(0); // assert anything, the test will fail if the expected headers are not available
 		}
+
+		[Test]
+		public async Task Aborts_Immediately_When_Cancellation_Token_Fires()
+		{
+			// Arrange: stream that yields headers and 1 status update, then hangs indefinitely
+			using var cts = new CancellationTokenSource();
+			await using var stream = new BlockingTestStream("{\"status\":\"Creating model\"}\n");
+			using var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+
+			// Act: enumerate first status update then cancel while second read is blocking
+			using var httpClient = new HttpClient(new EchoHandler(response)) { BaseAddress = new Uri("http://empty") };
+			var client = new OllamaApiClient(httpClient, "test-model");
+			var updates = new List<CreateModelResponse?>();
+
+			var act = async () =>
+			{
+				await foreach (var update in client.CreateModelAsync(new CreateModelRequest(), cts.Token))
+				{
+					updates.Add(update);
+					cts.CancelAfter(50);
+				}
+			};
+
+			await act().WaitAsync(TimeSpan.FromSeconds(1)).ShouldNotThrowAsync();
+			updates.Count.ShouldBe(1);
+		}
 	}
 
 	/// <summary>
@@ -271,6 +297,39 @@ public class OllamaApiClientTests
 	/// </summary>
 	public class GenerateMethod : OllamaApiClientTests
 	{
+		/// <summary>
+		/// A runner crash mid-stream is reported by Ollama as an {"error": ...} line after
+		/// regular chunks. It must surface as a <see cref="ResponseError"/> instead of ending the stream silently.
+		/// </summary>
+		[Test, NonParallelizable]
+		public async Task Throws_ResponseError_When_Stream_Contains_Error_Line()
+		{
+			await using var stream = new MemoryStream();
+
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StreamContent(stream)
+			};
+
+			await using var writer = new StreamWriter(stream, leaveOpen: true);
+			writer.AutoFlush = true;
+			await writer.WriteLineAsync("{\"model\":\"llama3.2\",\"created_at\":\"2025-01-01T00:00:00Z\",\"response\":\"Hel\",\"done\":false}");
+			await writer.WriteLineAsync("{\"error\":\"llama runner process has terminated: exit status 2\"}");
+			stream.Seek(0, SeekOrigin.Begin);
+
+			var received = new StringBuilder();
+
+			var ex = Should.Throw<ResponseError>(async () =>
+			{
+				await foreach (var part in _client.GenerateAsync(new GenerateRequest { Model = "model", Prompt = "Hi" }, CancellationToken.None))
+					received.Append(part?.Response);
+			});
+
+			ex.Message.ShouldContain("llama runner process has terminated");
+			received.ToString().ShouldBe("Hel");
+		}
+
 		[Test, NonParallelizable]
 		public async Task Returns_Streamed_Responses_At_Once()
 		{
@@ -295,6 +354,32 @@ public class OllamaApiClientTests
 			context.ShouldNotBeNull();
 			context.Response.ShouldBe("The sky is blue.");
 			context.Context.ShouldBe([1, 2, 3], ignoreOrder: true);
+		}
+
+		[Test]
+		public async Task Aborts_Immediately_When_Cancellation_Token_Fires()
+		{
+			// Arrange: stream that yields headers and 1 token, then hangs indefinitely
+			using var cts = new CancellationTokenSource();
+			await using var stream = new BlockingTestStream("{\"response\":\"The \",\"done\":false}\n");
+			using var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+
+			// Act: enumerate first token then cancel while second read is blocking
+			using var httpClient = new HttpClient(new EchoHandler(response)) { BaseAddress = new Uri("http://empty") };
+			var client = new OllamaApiClient(httpClient, "test-model");
+			var updates = new List<GenerateResponseStream?>();
+
+			var act = async () =>
+			{
+				await foreach (var update in client.GenerateAsync(new GenerateRequest { Stream = true }, cts.Token))
+				{
+					updates.Add(update);
+					cts.CancelAfter(50);
+				}
+			};
+
+			await act().WaitAsync(TimeSpan.FromSeconds(1)).ShouldNotThrowAsync();
+			updates.Count.ShouldBe(1);
 		}
 	}
 
@@ -412,6 +497,39 @@ public class OllamaApiClientTests
 	/// </summary>
 	public class ChatMethod : OllamaApiClientTests
 	{
+		/// <summary>
+		/// A runner crash mid-stream is reported by Ollama as an {"error": ...} line after
+		/// regular chunks. It must surface as a <see cref="ResponseError"/> instead of ending the stream silently.
+		/// </summary>
+		[Test, NonParallelizable]
+		public async Task Throws_ResponseError_When_Stream_Contains_Error_Line()
+		{
+			await using var stream = new MemoryStream();
+
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StreamContent(stream)
+			};
+
+			await using var writer = new StreamWriter(stream, leaveOpen: true);
+			writer.AutoFlush = true;
+			await writer.WriteLineAsync("{\"model\":\"llama3.2\",\"created_at\":\"2025-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}");
+			await writer.WriteLineAsync("{\"error\":\"llama runner process has terminated: exit status 2\"}");
+			stream.Seek(0, SeekOrigin.Begin);
+
+			var received = new StringBuilder();
+
+			var ex = Should.Throw<ResponseError>(async () =>
+			{
+				await foreach (var part in _client.ChatAsync(new ChatRequest { Model = "model", Messages = [new(ChatRole.User, "Hi")] }, CancellationToken.None))
+					received.Append(part?.Message?.Content);
+			});
+
+			ex.Message.ShouldContain("llama runner process has terminated");
+			received.ToString().ShouldBe("Hel");
+		}
+
 		[Test, NonParallelizable]
 		public async Task Receives_Response_Message_With_Metadata()
 		{
@@ -661,6 +779,73 @@ public class OllamaApiClientTests
 			var act = () => _client.ChatAsync(new ChatRequest(), CancellationToken.None).StreamToEndAsync();
 			await act.ShouldThrowAsync<OllamaException>();
 		}
+
+		[Test]
+		public async Task Aborts_Immediately_When_Cancellation_Token_Fires()
+		{
+			// Arrange: stream that yields headers and 1 token, then hangs indefinitely
+			using var cts = new CancellationTokenSource();
+			await using var stream = new BlockingTestStream();
+			using var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+
+			// Act: enumerate first token then cancel while second read is blocking
+			using var httpClient = new HttpClient(new EchoHandler(response)) { BaseAddress = new Uri("http://empty") };
+			var chatClient = new OllamaApiClient(httpClient, "test-model");
+			var updates = new List<ChatResponseStream?>();
+
+			var act = async () =>
+			{
+				await foreach (var update in chatClient.ChatAsync(new ChatRequest { Stream = true }, cts.Token))
+				{
+					updates.Add(update);
+					cts.CancelAfter(50);
+				}
+			};
+
+			await act().WaitAsync(TimeSpan.FromSeconds(1)).ShouldNotThrowAsync();
+			updates.Count.ShouldBe(1);
+		}
+	}
+
+	private sealed class EchoHandler(HttpResponseMessage response) : HttpMessageHandler
+	{
+		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+			=> Task.FromResult(response);
+	}
+
+	private sealed class BlockingTestStream(string firstLine = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello\"},\"done\":false}\n") : Stream
+	{
+		private readonly byte[] _firstToken = Encoding.UTF8.GetBytes(firstLine);
+		private bool _firstTokenRead;
+
+		public override bool CanRead => true;
+		public override bool CanSeek => false;
+		public override bool CanWrite => false;
+		public override long Length => throw new NotSupportedException();
+		public override long Position
+		{
+			get => throw new NotSupportedException();
+			set => throw new NotSupportedException();
+		}
+
+		public override void Flush() => throw new NotSupportedException();
+		public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+		public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+		public override void SetLength(long value) => throw new NotSupportedException();
+		public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+		public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+		{
+			if (!_firstTokenRead)
+			{
+				_firstTokenRead = true;
+				_firstToken.CopyTo(buffer);
+				return _firstToken.Length;
+			}
+
+			await Task.Delay(Timeout.Infinite, cancellationToken);
+			return 0;
+		}
 	}
 
 	/// <summary>
@@ -835,6 +1020,156 @@ public class OllamaApiClientTests
 			var version = await _client.GetVersionAsync(CancellationToken.None);
 
 			version.ShouldBe("0.6.8-rc1");
+		}
+	}
+
+	/// <summary>
+	/// Contains tests for the SystemOne method.
+	/// </summary>
+	public class SystemOneMethod : OllamaApiClientTests
+	{
+		[Test, NonParallelizable]
+		public async Task Returns_Deserialized_Response()
+		{
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StringContent("""{"model":"nimble","answers":{"label":{"type":"choice","choice":"bug","probabilities":{"billing":0.0125,"bug":0.9781,"account":0.0093},"confidence":0.8906}},"usage":{"input_tokens":174,"output_tokens":1}}""")
+			};
+
+			var request = new SystemOneRequest
+			{
+				Model = "nimble",
+				State = "Our checkout has returned 500 errors since 9am.",
+				Questions = new()
+				{
+					["label"] = new SystemOneChoiceQuestion
+					{
+						Instructions = "Which label fits this ticket?",
+						Criteria = new() { ["billing"] = "Payments and refunds", ["bug"] = "Software errors" }
+					}
+				}
+			};
+
+			var response = await _client.SystemOneAsync(request, CancellationToken.None);
+
+			_request.RequestUri!.AbsolutePath.ShouldBe("/v1/systemone");
+
+			var answer = response.Answers["label"].ShouldBeOfType<SystemOneChoiceAnswer>();
+			answer.Choice.ShouldBe("bug");
+			answer.Confidence.ShouldBe(0.8906);
+			response.Usage.InputTokens.ShouldBe(174);
+			response.Usage.OutputTokens.ShouldBe(1);
+		}
+
+		[Test, NonParallelizable]
+		public async Task Deserializes_Answers_With_Type_Discriminator_Not_Being_First()
+		{
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StringContent("""{"model":"nimble","answers":{"label":{"choice":"bug","probabilities":{"billing":0.1,"bug":0.9},"confidence":0.5,"type":"choice"},"refund":{"noul":0.25,"type":"noul"}},"usage":{"input_tokens":1,"output_tokens":1}}""")
+			};
+
+			var request = new SystemOneRequest
+			{
+				Model = "nimble",
+				State = "state",
+				Questions = new()
+				{
+					["label"] = new SystemOneChoiceQuestion
+					{
+						Instructions = "Which label fits this ticket?",
+						Criteria = new() { ["billing"] = "Payments and refunds", ["bug"] = "Software errors" }
+					},
+					["refund"] = new SystemOneNoulQuestion { Instructions = "Is a refund requested?" }
+				}
+			};
+
+			var response = await _client.SystemOneAsync(request, CancellationToken.None);
+
+			response.Answers["label"].ShouldBeOfType<SystemOneChoiceAnswer>().Choice.ShouldBe("bug");
+			response.Answers["refund"].ShouldBeOfType<SystemOneNoulAnswer>().Noul.ShouldBe(0.25);
+		}
+
+		[Test, NonParallelizable]
+		public async Task Sends_Images_When_Set()
+		{
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StringContent("""{"model":"clef-flash","answers":{"q":{"type":"noul","noul":0.9}},"usage":{"input_tokens":1,"output_tokens":1}}""")
+			};
+
+			var request = new SystemOneRequest
+			{
+				Model = "clef-flash",
+				State = "Is this a declined payment?",
+				Images = ["aGVsbG8="],
+				Questions = new() { ["q"] = new SystemOneNoulQuestion { Instructions = "Declined?" } }
+			};
+
+			await _client.SystemOneAsync(request, CancellationToken.None);
+
+			using var requestJson = JsonDocument.Parse(_requestContent);
+			var images = requestJson.RootElement.GetProperty("images");
+			images.GetArrayLength().ShouldBe(1);
+			images[0].GetString().ShouldBe("aGVsbG8=");
+		}
+
+		[Test, NonParallelizable]
+		public async Task Omits_Images_When_Not_Set()
+		{
+			_response = new HttpResponseMessage
+			{
+				StatusCode = HttpStatusCode.OK,
+				Content = new StringContent("""{"model":"nimble","answers":{},"usage":{"input_tokens":0,"output_tokens":0}}""")
+			};
+
+			await _client.SystemOneAsync(new SystemOneRequest
+			{
+				Model = "nimble",
+				State = "state",
+				Questions = new() { ["q"] = new SystemOneNoulQuestion { Instructions = "?" } }
+			}, CancellationToken.None);
+
+			using var requestJson = JsonDocument.Parse(_requestContent);
+			requestJson.RootElement.TryGetProperty("images", out _).ShouldBeFalse();
+		}
+
+		[Test, NonParallelizable]
+		public async Task Uses_Selected_Model_When_Request_Model_Is_Empty()
+		{
+			var previousModel = _client.SelectedModel;
+			_client.SelectedModel = "nimble";
+
+			try
+			{
+				_response = new HttpResponseMessage
+				{
+					StatusCode = HttpStatusCode.OK,
+					Content = new StringContent("""{"model":"nimble","answers":{},"usage":{"input_tokens":0,"output_tokens":0}}""")
+				};
+
+				var request = new SystemOneRequest
+				{
+					State = "state",
+					Questions = new()
+					{
+						["q"] = new SystemOneNoulQuestion { Instructions = "?" }
+					}
+				};
+
+				await _client.SystemOneAsync(request, CancellationToken.None);
+
+				_requestContent.ShouldNotBeNull();
+				using var requestJson = JsonDocument.Parse(_requestContent);
+				requestJson.RootElement.GetProperty("model").GetString().ShouldBe("nimble");
+			}
+			finally
+			{
+				_client.SelectedModel = previousModel;
+			}
 		}
 	}
 }

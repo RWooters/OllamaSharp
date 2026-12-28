@@ -537,6 +537,48 @@ public class AbstractionMapperTests
 		}
 
 		/// <summary>
+		/// Verifies that tool call ids are sent back on the assistant tool calls and the matching tool results,
+		/// together with the tool name.
+		/// </summary>
+		[Test]
+		public void Maps_ToolCall_Ids_And_Names_On_Outgoing_Tool_Results()
+		{
+			var messages = new List<ChatMessage>
+			{
+				new(Microsoft.Extensions.AI.ChatRole.User, "Weather in Paris and Tokyo?"),
+				new(
+					Microsoft.Extensions.AI.ChatRole.Assistant,
+					[
+						new FunctionCallContent("call_1", "get_weather", new Dictionary<string, object?> { ["city"] = "Paris" }),
+						new FunctionCallContent("call_2", "get_time", new Dictionary<string, object?> { ["city"] = "Tokyo" })
+					]),
+				new(
+					Microsoft.Extensions.AI.ChatRole.Tool,
+					[
+						new FunctionResultContent("call_1", "18C"),
+						new FunctionResultContent("call_2", "09:00"),
+						new FunctionResultContent("unknown_call", "?")
+					])
+			};
+
+			var request = AbstractionMapper.ToOllamaSharpChatRequest(null, messages, null, stream: false, JsonSerializerOptions.Default);
+			var mapped = request.Messages!.ToList();
+
+			mapped.Count.ShouldBe(5);
+			mapped[1].ToolCalls!.Select(tc => tc.Id).ShouldBe(["call_1", "call_2"]);
+
+			mapped[2].Role.ShouldBe(OllamaSharp.Models.Chat.ChatRole.Tool);
+			mapped[2].ToolCallId.ShouldBe("call_1");
+			mapped[2].ToolName.ShouldBe("get_weather");
+
+			mapped[3].ToolCallId.ShouldBe("call_2");
+			mapped[3].ToolName.ShouldBe("get_time");
+
+			mapped[4].ToolCallId.ShouldBe("unknown_call");
+			mapped[4].ToolName.ShouldBeNull();
+		}
+
+		/// <summary>
 		/// Verifies mapping when the original message contains only tool result contents.
 		/// </summary>
 		[Test]
@@ -880,6 +922,86 @@ public class AbstractionMapperTests
 			request.Think.ShouldBe(false);
 		}
 
+		/// <summary>
+		/// Verifies that TextReasoningContent is serialized to Thinking
+		/// </summary>
+		[Test]
+		public void Maps_Thinking_Content_On_Outgoing_Messages()
+		{
+			var messages = new List<ChatMessage>
+			{
+				new(Microsoft.Extensions.AI.ChatRole.Assistant, [new TextReasoningContent("Standalone reasoning.")]),
+				new(
+					Microsoft.Extensions.AI.ChatRole.Assistant,
+					[
+						new TextContent(string.Empty),
+						new TextReasoningContent("Step 1. "),
+						new TextReasoningContent("Step 2."),
+						new FunctionCallContent("call_1", "read_file", new Dictionary<string, object?> { ["path"] = "a.txt" })
+					]),
+				new(
+					Microsoft.Extensions.AI.ChatRole.Assistant,
+					[
+						new TextReasoningContent("Thought before answer."),
+						new TextContent("Final answer.")
+					])
+			};
+
+			var request = AbstractionMapper.ToOllamaSharpChatRequest(
+				null,
+				messages,
+				null,
+				stream: false,
+				JsonSerializerOptions.Default);
+
+			var mapped = request.Messages!.ToList();
+			mapped.Count.ShouldBe(3);
+
+			mapped[0].Thinking.ShouldBe("Standalone reasoning.");
+			mapped[0].Content.ShouldBe(string.Empty);
+			mapped[0].ToolCalls.ShouldBeNull();
+
+			mapped[1].Thinking.ShouldBe("Step 1. Step 2.");
+			mapped[1].Content.ShouldBe(string.Empty);
+			mapped[1].ToolCalls!.Count().ShouldBe(1);
+
+			mapped[2].Thinking.ShouldBe("Thought before answer.");
+			mapped[2].Content.ShouldBe("Final answer.");
+		}
+
+		/// <summary>
+		/// Verifies that NumPredict set via RawRepresentationFactory is kept when MaxOutputTokens is not set.
+		/// </summary>
+		[Test]
+		public void Maps_MaxOutputTokens_Does_Not_Clear_RawRepresentation_NumPredict()
+		{
+			var options = new ChatOptions
+			{
+				RawRepresentationFactory = _ => new ChatRequest { Options = new RequestOptions { NumPredict = 128 } },
+			};
+
+			var request = AbstractionMapper.ToOllamaSharpChatRequest(new MockChatClient(), [], options, stream: true, JsonSerializerOptions.Default);
+
+			request.Options.NumPredict.ShouldBe(128);
+		}
+
+		/// <summary>
+		/// Verifies that MaxOutputTokens is used when the RawRepresentationFactory request has no NumPredict.
+		/// </summary>
+		[Test]
+		public void Maps_MaxOutputTokens_When_RawRepresentation_Has_No_NumPredict()
+		{
+			var options = new ChatOptions
+			{
+				MaxOutputTokens = 64,
+				RawRepresentationFactory = _ => new ChatRequest { Options = new RequestOptions { Temperature = 0.2f } },
+			};
+
+			var request = AbstractionMapper.ToOllamaSharpChatRequest(new MockChatClient(), [], options, stream: true, JsonSerializerOptions.Default);
+
+			request.Options.NumPredict.ShouldBe(64);
+		}
+
 		private sealed class MockChatClient : IChatClient
 		{
 			public void Dispose() { }
@@ -943,6 +1065,30 @@ public class AbstractionMapperTests
 			response.Usage.InputTokenCount.ShouldBe(411);
 			response.Usage.OutputTokenCount.ShouldBe(111);
 			response.Usage.TotalTokenCount.ShouldBe(111 + 411);
+			response.Usage.CachedInputTokenCount.ShouldBeNull();
+		}
+
+		/// <summary>
+		/// Verifies that the cached prompt token count is mapped to the usage details.
+		/// </summary>
+		[Test]
+		public void Maps_Prompt_Eval_Cached_Count_To_Usage()
+		{
+			var stream = new ChatDoneResponseStream
+			{
+				Done = true,
+				EvalCount = 10,
+				Message = new Message { Role = OllamaSharp.Models.Chat.ChatRole.Assistant, Content = "Hi." },
+				Model = "qwen3.5:35b-a3b",
+				PromptEvalCount = 400,
+				PromptEvalCachedCount = 380
+			};
+
+			var response = AbstractionMapper.ToChatResponse(stream, usedModel: null);
+
+			response.Usage.ShouldNotBeNull();
+			response.Usage.InputTokenCount.ShouldBe(400);
+			response.Usage.CachedInputTokenCount.ShouldBe(380);
 		}
 	}
 
@@ -1011,6 +1157,34 @@ public class AbstractionMapperTests
 			streamingChatCompletion.ResponseId.ShouldBe("12345");
 			streamingChatCompletion.Role.ShouldBe(Microsoft.Extensions.AI.ChatRole.Assistant);
 			streamingChatCompletion.Text.ShouldBeEmpty();
+		}
+
+		/// <summary>
+		/// Verifies that the tool call id sent by Ollama is used as the call id instead of a random one.
+		/// </summary>
+		[Test]
+		public void Maps_ToolCall_Id_From_Response()
+		{
+			var message = new Message
+			{
+				Role = OllamaSharp.Models.Chat.ChatRole.Assistant,
+				Content = "",
+				ToolCalls =
+				[
+					new Message.ToolCall
+					{
+						Id = "call_abc",
+						Function = new Message.Function { Name = "get_weather", Arguments = new Dictionary<string, object?>() }
+					}
+				]
+			};
+
+			var stream = new ChatResponseStream { Done = true, Message = message, Model = "qwen3.5:35b-a3b" };
+
+			var chatMessage = AbstractionMapper.ToChatResponseUpdate(stream, "12345");
+
+			var toolCall = chatMessage.Contents.OfType<FunctionCallContent>().Single();
+			toolCall.CallId.ShouldBe("call_abc");
 		}
 
 		/// <summary>

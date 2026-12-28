@@ -108,13 +108,13 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 		{
 			// Use standard serialization without source generation for better compatibility
 			OutgoingJsonSerializerOptions = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-			IncomingJsonSerializerOptions = new JsonSerializerOptions();
+			IncomingJsonSerializerOptions = new JsonSerializerOptions { AllowOutOfOrderMetadataProperties = true };
 		}
 		else
 		{
 			// Use source generation for NativeAOT scenarios
 			OutgoingJsonSerializerOptions = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, TypeInfoResolver = jsonSerializerContext };
-			IncomingJsonSerializerOptions = new JsonSerializerOptions { TypeInfoResolver = jsonSerializerContext };
+			IncomingJsonSerializerOptions = new JsonSerializerOptions { TypeInfoResolver = jsonSerializerContext, AllowOutOfOrderMetadataProperties = true };
 		}
 	}
 
@@ -208,6 +208,15 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 
 		await foreach (var result in ProcessStreamedChatResponseAsync(response, cancellationToken).ConfigureAwait(false))
 			yield return result;
+	}
+
+	/// <inheritdoc />
+	public Task<SystemOneResponse> SystemOneAsync(SystemOneRequest request, CancellationToken cancellationToken = default)
+	{
+		if (string.IsNullOrEmpty(request.Model))
+			request.Model = SelectedModel;
+
+		return PostAsync<SystemOneRequest, SystemOneResponse>(Endpoints.SystemOne, request, cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -316,18 +325,16 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 
 	private async IAsyncEnumerable<TLine?> ProcessStreamedResponseAsync<TLine>(HttpResponseMessage response, [EnumeratorCancellation] CancellationToken cancellationToken)
 	{
-		var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+		using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
 		using var reader = new StreamReader(stream);
 
 		while (!cancellationToken.IsCancellationRequested)
 		{
-			var line = await reader.ReadLineAsync().ConfigureAwait(false);
+			var line = await ReadLineAsync(reader, cancellationToken).ConfigureAwait(false);
 			if (line == null)
 				break;
 
-			var error = JsonSerializer.Deserialize<ErrorResponse?>(line, IncomingJsonSerializerOptions);
-			if (!string.IsNullOrEmpty(error?.Message))
-				throw new ResponseError(error!.Message);
+			ThrowIfErrorLine(line);
 
 			yield return JsonSerializer
 				.Deserialize<TLine?>(
@@ -337,6 +344,18 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 		}
 	}
 
+	/// <summary>
+	/// Ollama reports failures after the response headers were sent (e.g. a crashed runner)
+	/// as an <c>{"error": ...}</c> line in the stream. Without this check such a line would
+	/// deserialize into an empty chunk and the stream would end as if it had completed.
+	/// </summary>
+	private void ThrowIfErrorLine(string line)
+	{
+		var error = JsonSerializer.Deserialize<ErrorResponse?>(line, IncomingJsonSerializerOptions);
+		if (!string.IsNullOrEmpty(error?.Message))
+			throw new ResponseError(error!.Message);
+	}
+
 	private async IAsyncEnumerable<GenerateResponseStream?> ProcessStreamedCompletionResponseAsync(HttpResponseMessage response, [EnumeratorCancellation] CancellationToken cancellationToken)
 	{
 		using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
@@ -344,9 +363,11 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 
 		while (!cancellationToken.IsCancellationRequested)
 		{
-			var line = await reader.ReadLineAsync().ConfigureAwait(false);
+			var line = await ReadLineAsync(reader, cancellationToken).ConfigureAwait(false);
 			if (line == null)
 				break;
+			ThrowIfErrorLine(line);
+
 			var streamedResponse = JsonSerializer.Deserialize<GenerateResponseStream>(line, IncomingJsonSerializerOptions);
 
 			yield return streamedResponse?.Done ?? false
@@ -362,9 +383,11 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 
 		while (!cancellationToken.IsCancellationRequested)
 		{
-			var line = await reader.ReadLineAsync().ConfigureAwait(false);
+			var line = await ReadLineAsync(reader, cancellationToken).ConfigureAwait(false);
 			if (line == null)
 				break;
+			ThrowIfErrorLine(line);
+
 			var streamedResponse = JsonSerializer.Deserialize<ChatResponseStream>(line, IncomingJsonSerializerOptions);
 
 			yield return streamedResponse?.Done ?? false
@@ -372,6 +395,23 @@ public class OllamaApiClient : IOllamaApiClient, IChatClient, IEmbeddingGenerato
 				: streamedResponse;
 		}
 	}
+
+#if NET7_0_OR_GREATER
+	private static async ValueTask<string?> ReadLineAsync(StreamReader reader, CancellationToken cancellationToken)
+	{
+		try
+		{
+			return await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+		}
+		catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+		{
+			return null;
+		}
+	}
+#else
+	private static Task<string?> ReadLineAsync(StreamReader reader, CancellationToken _)
+		=> reader.ReadLineAsync();
+#endif
 
 	/// <summary>
 	/// Sends an HTTP request message to the Ollama API.
